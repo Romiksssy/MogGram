@@ -1,0 +1,75 @@
+name: Build MogGram
+on: workflow_dispatch
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+
+      - name: Get MogGram patch
+        uses: actions/checkout@v4
+        with:
+          path: patch
+
+      - name: Get sources with submodules
+        uses: actions/checkout@v4
+        with:
+          ref: 7686fe17d85d8cf9529e21fcc1117f7db05bb08d
+          submodules: recursive
+          path: src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Apply MogGram changes
+        working-directory: src
+        run: git apply --whitespace=nowarn ../patch/moggram.patch
+
+      - name: Keys and settings
+        working-directory: src
+        env:
+          TG_APP_ID: ${{ secrets.TG_APP_ID }}
+          TG_APP_HASH: ${{ secrets.TG_APP_HASH }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$TG_APP_ID" -a -n "$TG_APP_HASH" -a -n "$KEYSTORE_BASE64" || { echo "Add the 3 secrets first"; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > moggram.p12
+          sed -i "s#'../Your_Key.jks'#'../moggram.p12'#; s#'Your_Password'#'moggram'#; s#'Your_Alias'#'moggram'#" TMessagesProj_App*/build.gradle
+          python3 - <<'PY'
+          import os
+          f = 'TMessagesProj/src/main/java/uz/unnarsx/cherrygram/Extra.kt'
+          arrays = ['FILE_NAME_HASH', 'GITLAB_RAW_URL_HASH', 'FILE_NAME_MARKETPLACE_HASH',
+                    'GITLAB_RAW_URL_MARKETPLACE_HASH', 'FILE_NAME_BLOCKED_HASH', 'GITLAB_RAW_URL_BLOCKED_HASH',
+                    'FILE_NAME_BADGE_COLORS_HASH', 'GITLAB_RAW_URL_BADGE_COLORS_HASH',
+                    'FILE_NAME_TON_RATE_HASH', 'TG_BLOCKED_URL', 'VERIF_LOG']
+          s = 'package uz.unnarsx.cherrygram\n\nobject Extra {\n'
+          s += '    fun getAppID(): Int = %d\n' % int(os.environ['TG_APP_ID'].strip())
+          s += '    fun getAppHash(): String = "%s"\n' % os.environ['TG_APP_HASH'].strip()
+          s += '    const val SMS_HASH = ""\n'
+          for n in arrays:
+              s += '    val %s: Array<String> = arrayOf("")\n' % n
+          for n in ['A', 'L', 'R', 'T', 'U']:
+              s += '    val Name_%s: Array<String> = arrayOf("disabled_%s_moggram")\n' % (n, n)
+          open(f, 'w').write(s + '}\n')
+          PY
+
+      - name: Build
+        working-directory: src
+        run: ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MogGram-apk
+          path: src/TMessagesProj_AppStandalone/**/*.apk
+          if-no-files-found: error 
